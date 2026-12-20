@@ -1,0 +1,849 @@
+#!/usr/bin/env python3
+"""whatsit — ultra-fast console guidebook powered by Antigravity CLI (agy).
+
+Inspects a local file, directory, command, or term in <15ms and queries a warm
+background `agy` session (auto-started, auto-exits when idle) for a neutral,
+concise 1-2 sentence reference streamed straight to stdout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import os
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import time
+import zipfile
+from pathlib import Path
+
+DEFAULT_MODEL = os.environ.get("WHATSIT_MODEL", "gemini-helium-low")
+IDLE_TIMEOUT_SEC = int(os.environ.get("WHATSIT_IDLE_TIMEOUT", "900"))  # 15 min
+MAX_TURNS_PER_SESSION = int(os.environ.get("WHATSIT_MAX_TURNS", "25"))
+TURN_TIMEOUT_SEC = 45.0
+MAX_SCAN_ENTRIES = 500
+MAX_LIST_ITEMS = 25
+MAX_PREVIEW_CHARS = 1200
+
+MARKER_FILES = (
+    "README.md",
+    "README.txt",
+    "README",
+    "package.json",
+    "pyproject.toml",
+    "Cargo.toml",
+    "go.mod",
+    "platformio.ini",
+    "CMakeLists.txt",
+    "Makefile",
+    "Dockerfile",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "manifest.json",
+    "mod.json",
+    "info.json",
+)
+
+
+def runtime_dir() -> Path:
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if base and os.path.isdir(base) and os.access(base, os.W_OK):
+        return Path(base)
+    return Path(f"/tmp/whatsit-{os.getuid()}")
+
+
+def sock_path() -> Path:
+    d = runtime_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "whatsit.sock"
+
+
+def pid_path() -> Path:
+    d = runtime_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "whatsit.pid"
+
+
+def fmt_size(n: int) -> str:
+    val = float(n)
+    for unit in ("B", "K", "M", "G", "T"):
+        if val < 1024 or unit == "T":
+            return f"{int(val)}{unit}" if unit == "B" else f"{val:.1f}{unit}"
+        val /= 1024
+    return f"{n}B"
+
+
+def run_quick(cmd: list[str], timeout: float = 0.6) -> str:
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return res.stdout.strip()
+    except Exception:
+        return ""
+
+
+def read_text_head(path: Path, max_lines: int = 25, max_chars: int = MAX_PREVIEW_CHARS) -> str:
+    try:
+        with path.open("rb") as f:
+            raw = f.read(4096)
+        if not raw or b"\x00" in raw:
+            return ""
+        text = raw.decode("utf-8", errors="replace")
+        lines = text.splitlines()[:max_lines]
+        out = "\n".join(lines)
+        if len(out) > max_chars:
+            out = out[:max_chars] + "…"
+        return out.strip()
+    except Exception:
+        return ""
+
+
+def peek_archive(path: Path) -> list[str]:
+    try:
+        if path.stat().st_size > 50 * 1024 * 1024:
+            return []
+        name_l = path.name.lower()
+        if name_l.endswith(".zip"):
+            with zipfile.ZipFile(path) as zf:
+                return zf.namelist()[:15]
+        if any(
+            name_l.endswith(ext)
+            for ext in (".tar", ".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar.zst")
+        ):
+            with tarfile.open(path, "r:*") as tf:
+                names: list[str] = []
+                for m in tf:
+                    names.append(m.name)
+                    if len(names) >= 15:
+                        break
+                return names
+    except Exception:
+        return []
+    return []
+
+
+def resolve_target(raw_args: list[str]) -> tuple[str, Path | None]:
+    if not raw_args:
+        return ".", Path.cwd()
+
+    joined = " ".join(raw_args).strip()
+    if not joined:
+        return ".", Path.cwd()
+
+    # Exact path (supports unquoted names with spaces, e.g. `whatsit Рабочая папка`)
+    cand = Path(joined).expanduser()
+    if cand.exists() or cand.is_symlink():
+        return joined, cand
+
+    stripped = joined.rstrip("/")
+    if stripped and stripped != joined:
+        cand2 = Path(stripped).expanduser()
+        if cand2.exists() or cand2.is_symlink():
+            return joined, cand2
+
+    # Case-insensitive match inside current directory
+    if "/" not in joined:
+        low = joined.lower()
+        try:
+            with os.scandir(".") as it:
+                for entry in it:
+                    if entry.name.lower() == low:
+                        return entry.name, Path(entry.path)
+        except OSError:
+            pass
+
+    return joined, None
+
+
+def inspect_dir(path: Path) -> str:
+    abs_p = path.resolve()
+    is_home = abs_p == Path.home().resolve()
+    parts: list[str] = [f"Тип: каталог\nПуть: {abs_p}"]
+    if is_home:
+        parts.append("Примечание: корневой домашний каталог текущего пользователя (~)")
+
+    vis_dirs: list[str] = []
+    vis_files: list[tuple[str, int]] = []
+    hid_dirs: list[str] = []
+    hid_files: list[tuple[str, int]] = []
+    exts: collections.Counter[str] = collections.Counter()
+    truncated = False
+
+    try:
+        with os.scandir(abs_p) as it:
+            for idx, entry in enumerate(it):
+                if idx >= MAX_SCAN_ENTRIES:
+                    truncated = True
+                    break
+                is_hidden = entry.name.startswith(".")
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    if is_dir:
+                        (hid_dirs if is_hidden else vis_dirs).append(entry.name)
+                    else:
+                        sz = entry.stat(follow_symlinks=False).st_size
+                        (hid_files if is_hidden else vis_files).append((entry.name, sz))
+                        if not is_hidden:
+                            ext = Path(entry.name).suffix.lower()
+                            if ext and len(ext) <= 12:
+                                exts[ext] += 1
+                except OSError:
+                    (hid_files if is_hidden else vis_files).append((entry.name, 0))
+    except PermissionError:
+        parts.append("Доступ: нет прав на чтение каталога")
+        return "\n".join(parts)
+    except OSError as e:
+        parts.append(f"Ошибка чтения: {e}")
+        return "\n".join(parts)
+
+    vis_dirs.sort(key=str.lower)
+    vis_files.sort(key=lambda x: x[0].lower())
+    hid_dirs.sort(key=str.lower)
+    hid_files.sort(key=lambda x: x[0].lower())
+
+    total_dirs = len(vis_dirs) + len(hid_dirs)
+    total_files = len(vis_files) + len(hid_files)
+    hid_total = len(hid_dirs) + len(hid_files)
+    more = "+" if truncated else ""
+
+    summary = f"Элементов: {total_dirs}{more} папок, {total_files}{more} файлов"
+    if hid_total:
+        summary += f" (из них скрытых: {hid_total})"
+    parts.append(summary)
+
+    if exts:
+        top_ext = ", ".join(f"{cnt}×{ext}" for ext, cnt in exts.most_common(6))
+        parts.append(f"Основные расширения: {top_ext}")
+
+    # Prioritize visible entries; only show hidden names when dir has no visible content
+    listing: list[str] = []
+    if vis_dirs or vis_files:
+        for d in vis_dirs[:15]:
+            listing.append(f"{d}/")
+        rem = max(0, MAX_LIST_ITEMS - len(listing))
+        for fname, sz in vis_files[:rem]:
+            listing.append(f"{fname} ({fmt_size(sz)})")
+    else:
+        for d in hid_dirs[:15]:
+            listing.append(f"{d}/")
+        rem = max(0, MAX_LIST_ITEMS - len(listing))
+        for fname, sz in hid_files[:rem]:
+            listing.append(f"{fname} ({fmt_size(sz)})")
+
+    if listing:
+        parts.append("Содержимое:\n  " + ", ".join(listing))
+    else:
+        parts.append("Содержимое: пусто")
+
+    # If directory has only a few visible subdirs and no files, peek 1 level deeper
+    if not is_home and not vis_files and 0 < len(vis_dirs) <= 4:
+        sub_bits: list[str] = []
+        for d in vis_dirs:
+            try:
+                sub = sorted(x for x in os.listdir(abs_p / d) if not x.startswith("."))[:8]
+                if sub:
+                    sub_bits.append(f"{d}/: {', '.join(sub)}")
+            except OSError:
+                pass
+        if sub_bits:
+            parts.append("Внутри подпапок:\n  " + "\n  ".join(sub_bits))
+
+    # Read up to 2 key marker files for project directories (skip in home dir)
+    if not is_home:
+        snippets = 0
+        for rel in MARKER_FILES:
+            if snippets >= 2:
+                break
+            fp = abs_p / rel
+            if fp.is_file():
+                head = read_text_head(fp, max_lines=14, max_chars=500)
+                if head:
+                    parts.append(f"Фрагмент {rel}:\n{head}")
+                    snippets += 1
+
+    return "\n".join(parts)
+
+
+def inspect_file(path: Path) -> str:
+    parts: list[str] = []
+    if path.is_symlink():
+        try:
+            target = os.readlink(path)
+        except OSError:
+            target = "?"
+        exists = path.exists()
+        parts.append(f"Тип: симлинк -> {target}" + ("" if exists else " (битый)"))
+        if not exists:
+            parts.append(f"Путь: {path.absolute()}")
+            return "\n".join(parts)
+
+    abs_p = path.resolve()
+    try:
+        st = path.stat()
+        sz = fmt_size(st.st_size)
+        is_exec = bool(st.st_mode & 0o111)
+    except OSError as e:
+        return f"Путь: {abs_p}\nОшибка stat: {e}"
+
+    file_desc = run_quick(["file", "-b", "--", str(abs_p)])
+    parts.append(f"Тип: файл ({file_desc or 'неизвестно'})")
+    parts.append(f"Путь: {abs_p}")
+    parts.append(f"Размер: {sz}" + (" | исполняемый" if is_exec else ""))
+
+    arch = peek_archive(abs_p)
+    if arch:
+        parts.append("Архив (первые файлы): " + ", ".join(arch))
+    elif st.st_size > 0 and st.st_size <= 5 * 1024 * 1024:
+        low_desc = file_desc.lower()
+        looks_text = (
+            not file_desc
+            or "text" in low_desc
+            or "json" in low_desc
+            or "xml" in low_desc
+            or "script" in low_desc
+            or "empty" in low_desc
+            or "ascii" in low_desc
+            or "utf-8" in low_desc
+        )
+        if looks_text:
+            head = read_text_head(abs_p, max_lines=25, max_chars=MAX_PREVIEW_CHARS)
+            if head:
+                parts.append(f"Начало файла:\n{head}")
+
+    return "\n".join(parts)
+
+
+def inspect_concept(query: str) -> str:
+    parts: list[str] = [f"Запрос (не локальный путь в {Path.cwd()}): {query}"]
+    if " " not in query:
+        which_p = shutil.which(query)
+        if which_p:
+            parts.append(f"Команда в PATH: {which_p}")
+            wp = Path(which_p)
+            if wp.is_symlink():
+                try:
+                    parts.append(f"Симлинк на: {os.readlink(wp)}")
+                except OSError:
+                    pass
+            whatis = run_quick(["whatis", query], timeout=0.4)
+            if whatis:
+                parts.append(f"man/whatis: {whatis.splitlines()[0]}")
+    return "\n".join(parts)
+
+
+def build_prompt(query: str, target: Path | None) -> tuple[str, str]:
+    if target is not None:
+        if target.is_dir():
+            snapshot = inspect_dir(target)
+        else:
+            snapshot = inspect_file(target)
+    else:
+        snapshot = inspect_concept(query)
+
+    prompt = (
+        "Ты — сухой справочник-путеводитель по файловой системе, а не обзорщик. "
+        "Ответь на русском строго в 1-2 коротких нейтральных предложения по сути, без воды, "
+        "без догадок («судя по...»), без перечисления списков программ/скрытых папок и без markdown-заголовков.\n"
+        "- Если это системный/служебный файл, системный каталог, конфиг или команда: "
+        "сухо укажи назначение, роль для системы и важность (критично / не удалять / безопасно чистить).\n"
+        "- Если это стандартная или пользовательская папка (домашняя, Документы, Загрузки, рабочая, проектная): "
+        "сдержанно и обобщённо назови её назначение и тип содержимого, не разбирая дефолтные или скрытые элементы.\n"
+        "НЕ вызывай никакие инструменты, опирайся только на снимок ниже.\n\n"
+        f"{snapshot}"
+    )
+    return prompt, snapshot
+
+
+# ---------------------------------------------------------------------------
+# Warm daemon (holds one live `agy --input-format stream-json` process)
+# ---------------------------------------------------------------------------
+
+
+class AgyWorker:
+    def __init__(self, model: str):
+        self.model = model
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.turns = 0
+        self._buf = bytearray()
+
+    def _readline_raw(self, deadline: float) -> str | None:
+        assert self.proc is not None and self.proc.stdout is not None
+        fd = self.proc.stdout.fileno()
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._buf[: nl + 1])
+                del self._buf[: nl + 1]
+                return line.decode("utf-8", errors="replace")
+
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            rlist, _, _ = select.select([fd], [], [], min(1.0, rem))
+            if not rlist:
+                if self.proc.poll() is not None:
+                    return ""
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return ""
+            self._buf.extend(chunk)
+
+    def ensure_started(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            if self.turns < MAX_TURNS_PER_SESSION:
+                return
+            self.close()
+
+        self._buf.clear()
+        self.proc = subprocess.Popen(
+            [
+                "agy",
+                "--model",
+                self.model,
+                "--disable-slash-commands",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd="/tmp",
+            bufsize=0,
+        )
+        self.turns = 0
+        deadline = time.monotonic() + 20.0
+        while True:
+            line = self._readline_raw(deadline)
+            if line is None:
+                self.close()
+                raise RuntimeError("agy init timed out")
+            if line == "":
+                self.close()
+                raise RuntimeError("agy exited during init")
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if ev.get("event") == "init":
+                return
+
+    def ask_stream(self, prompt: str, send_chunk) -> None:
+        self.ensure_started()
+        assert self.proc is not None and self.proc.stdin is not None
+
+        payload = (
+            json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+        ).encode("utf-8")
+        self.proc.stdin.write(payload)
+        self.proc.stdin.flush()
+        self.turns += 1
+
+        got_delta = False
+        deadline = time.monotonic() + TURN_TIMEOUT_SEC
+        while True:
+            line = self._readline_raw(deadline)
+            if line is None:
+                self.close()
+                raise RuntimeError("agy response timed out")
+            if line == "":
+                self.close()
+                raise RuntimeError("agy EOF mid-turn")
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            etype = ev.get("event")
+            if etype == "step_update":
+                su = ev.get("step_update") or {}
+                if su.get("step_type") == "agent_response":
+                    td = su.get("text_delta")
+                    if td:
+                        got_delta = True
+                        send_chunk(td)
+            elif etype == "result":
+                res = ev.get("result") or {}
+                if res.get("status") not in ("SUCCESS", None):
+                    err = res.get("error") or f"status={res.get('status')}"
+                    raise RuntimeError(err)
+                if not got_delta:
+                    resp = res.get("response", "")
+                    if resp:
+                        send_chunk(resp)
+                return
+
+    def close(self) -> None:
+        if self.proc is not None:
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            self.proc = None
+            self.turns = 0
+            self._buf.clear()
+
+
+def run_daemon(model: str) -> int:
+    sp = sock_path()
+    pp = pid_path()
+
+    if sp.exists():
+        try:
+            sp.unlink()
+        except OSError:
+            pass
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sp))
+    os.chmod(sp, 0o600)
+    srv.listen(8)
+    srv.settimeout(1.0)
+
+    pp.write_text(f"{os.getpid()}\n{model}\n")
+    worker = AgyWorker(model)
+    running = True
+
+    def _stop(_signum, _frame):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    last_active = time.monotonic()
+
+    try:
+        while running:
+            if time.monotonic() - last_active > IDLE_TIMEOUT_SEC:
+                break
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+            last_active = time.monotonic()
+            with conn:
+                conn.settimeout(5.0)
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                if not buf:
+                    continue
+                try:
+                    req = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+                except Exception:
+                    continue
+
+                cmd = req.get("cmd")
+                if cmd == "ping":
+                    resp = (
+                        json.dumps({"ok": True, "model": model, "pid": os.getpid(), "turns": worker.turns})
+                        + "\n"
+                    )
+                    conn.sendall(resp.encode("utf-8"))
+                    continue
+                if cmd == "stop":
+                    conn.sendall(b'{"ok":true}\n')
+                    running = False
+                    continue
+                if cmd != "ask":
+                    continue
+
+                prompt = req.get("prompt", "")
+                client_alive = True
+
+                def send_chunk(text: str) -> None:
+                    nonlocal client_alive
+                    if not client_alive:
+                        return
+                    try:
+                        frame = json.dumps({"t": text}, ensure_ascii=False) + "\n"
+                        conn.sendall(frame.encode("utf-8"))
+                    except OSError:
+                        client_alive = False
+
+                try:
+                    worker.ask_stream(prompt, send_chunk)
+                    if client_alive:
+                        conn.sendall(b'{"done":true}\n')
+                except Exception as e:
+                    if client_alive:
+                        try:
+                            err_frame = json.dumps({"err": str(e)}, ensure_ascii=False) + "\n"
+                            conn.sendall(err_frame.encode("utf-8"))
+                        except OSError:
+                            pass
+    finally:
+        worker.close()
+        srv.close()
+        for p in (sp, pp):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    return 0
+
+
+def ping_daemon() -> dict | None:
+    sp = sock_path()
+    if not sp.exists():
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1.0)
+            s.connect(str(sp))
+            s.sendall(b'{"cmd":"ping"}\n')
+            data = s.recv(4096).decode("utf-8").strip()
+            return json.loads(data) if data else None
+    except Exception:
+        return None
+
+
+def stop_daemon() -> bool:
+    sp = sock_path()
+    if not sp.exists():
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1.5)
+            s.connect(str(sp))
+            s.sendall(b'{"cmd":"stop"}\n')
+            s.recv(1024)
+            return True
+    except Exception:
+        try:
+            sp.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def ensure_daemon(model: str) -> bool:
+    info = ping_daemon()
+    if info and info.get("ok"):
+        if info.get("model") == model:
+            return True
+        return False
+
+    exe = os.path.realpath(__file__)
+    subprocess.Popen(
+        [sys.executable, exe, "--_daemon", "--model", model],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        if ping_daemon():
+            return True
+        time.sleep(0.08)
+    return False
+
+
+def query_daemon(prompt: str) -> tuple[bool, str]:
+    sp = sock_path()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(TURN_TIMEOUT_SEC + 5.0)
+        s.connect(str(sp))
+        req = json.dumps({"cmd": "ask", "prompt": prompt}, ensure_ascii=False) + "\n"
+        s.sendall(req.encode("utf-8"))
+
+        buf = b""
+        printed_any = False
+        ended_nl = False
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                if not line:
+                    continue
+                msg = json.loads(line.decode("utf-8"))
+                if "t" in msg:
+                    t = msg["t"]
+                    sys.stdout.write(t)
+                    sys.stdout.flush()
+                    printed_any = True
+                    ended_nl = t.endswith("\n")
+                elif "err" in msg:
+                    return False, msg["err"]
+                elif msg.get("done"):
+                    if printed_any and not ended_nl:
+                        sys.stdout.write("\n")
+                        sys.stdout.flush()
+                    return True, ""
+    if printed_any and not ended_nl:
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+    return printed_any, "" if printed_any else "daemon closed connection"
+
+
+def query_direct(prompt: str, model: str) -> int:
+    proc = subprocess.Popen(
+        [
+            "agy",
+            "--model",
+            model,
+            "--disable-slash-commands",
+            "--output-format",
+            "stream-json",
+            "-p",
+            prompt,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd="/tmp",
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    got_delta = False
+    ended_nl = False
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        et = ev.get("event")
+        if et == "step_update":
+            su = ev.get("step_update") or {}
+            if su.get("step_type") == "agent_response":
+                td = su.get("text_delta")
+                if td:
+                    got_delta = True
+                    ended_nl = td.endswith("\n")
+                    sys.stdout.write(td)
+                    sys.stdout.flush()
+        elif et == "result":
+            res = ev.get("result") or {}
+            if not got_delta and res.get("response"):
+                r = res["response"]
+                ended_nl = r.endswith("\n")
+                sys.stdout.write(r)
+                sys.stdout.flush()
+                got_delta = True
+            if res.get("status") not in ("SUCCESS", None):
+                sys.stderr.write(f"whatsit: {res.get('error', res.get('status'))}\n")
+                proc.wait()
+                return 1
+    proc.wait()
+    if got_delta and not ended_nl:
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+    if not got_delta and proc.returncode != 0:
+        err = proc.stderr.read().strip() if proc.stderr else ""
+        sys.stderr.write(f"whatsit: agy error ({proc.returncode}): {err}\n")
+        return proc.returncode or 1
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="whatsit",
+        description="Быстрая консольная справка по файлу, папке, команде или термину через agy.",
+    )
+    parser.add_argument(
+        "target", nargs="*", help="Файл, папка (можно с пробелами без кавычек) или термин"
+    )
+    parser.add_argument(
+        "-m", "--model", default=DEFAULT_MODEL, help=f"Модель agy (по умолчанию: {DEFAULT_MODEL})"
+    )
+    parser.add_argument("--cold", action="store_true", help="Разовый запуск без фонового демона")
+    parser.add_argument("--stop", action="store_true", help="Остановить фоновый демон")
+    parser.add_argument("--status", action="store_true", help="Статус фонового демона")
+    parser.add_argument(
+        "-v", "--verbose", action="store_true", help="Показать собранный снимок и время ответа"
+    )
+    parser.add_argument("--_daemon", action="store_true", help=argparse.SUPPRESS)
+
+    args = parser.parse_args()
+
+    if args._daemon:
+        return run_daemon(args.model)
+
+    if args.stop:
+        if stop_daemon():
+            print("whatsit daemon stopped")
+        else:
+            print("whatsit daemon not running")
+        return 0
+
+    if args.status:
+        info = ping_daemon()
+        if info:
+            print(
+                f"running (pid={info.get('pid')}, model={info.get('model')}, turns={info.get('turns')})"
+            )
+        else:
+            print("stopped")
+        return 0
+
+    t0 = time.monotonic()
+    query, target_path = resolve_target(args.target)
+    prompt, snapshot = build_prompt(query, target_path)
+
+    if args.verbose:
+        sys.stderr.write(f"--- snapshot ({(time.monotonic()-t0)*1000:.1f}ms) ---\n{snapshot}\n---\n")
+
+    rc = 0
+    if not args.cold and ensure_daemon(args.model):
+        try:
+            ok, err = query_daemon(prompt)
+            if not ok:
+                if args.verbose:
+                    sys.stderr.write(f"[daemon fallback: {err}]\n")
+                rc = query_direct(prompt, args.model)
+        except Exception as e:
+            if args.verbose:
+                sys.stderr.write(f"[daemon error fallback: {e}]\n")
+            rc = query_direct(prompt, args.model)
+    else:
+        rc = query_direct(prompt, args.model)
+
+    if args.verbose:
+        sys.stderr.write(f"[{time.monotonic()-t0:.2f}s]\n")
+    return rc
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.stdout.write("\n")
+        sys.exit(130)
