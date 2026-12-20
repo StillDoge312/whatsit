@@ -3,13 +3,13 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-chmod +x "$DIR/whatsit"
+chmod +x "$DIR/whts"
 mkdir -p "$HOME/.local/bin"
-ln -sf "$DIR/whatsit" "$HOME/.local/bin/whatsit"
+ln -sf "$DIR/whts" "$HOME/.local/bin/whts"
 
 if [ -d "$HOME/.config/fish/completions" ]; then
-  ln -sf "$DIR/completions/whatsit.fish" "$HOME/.config/fish/completions/whatsit.fish"
+  ln -sf "$DIR/completions/whts.fish" "$HOME/.config/fish/completions/whts.fish"
 fi
 
-"$HOME/.local/bin/whatsit" --stop >/dev/null 2>&1 || true
-echo "Installed: ~/.local/bin/whatsit -> $DIR/whatsit"
+"$HOME/.local/bin/whts" --stop >/dev/null 2>&1 || true
+echo "Installed: ~/.local/bin/whts -> $DIR/whts"

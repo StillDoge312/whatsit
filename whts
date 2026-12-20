@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""whatsit — ultra-fast console guidebook powered by Antigravity CLI (agy).
+"""whts — ultra-fast console guidebook powered by Antigravity CLI (agy).
 
 Inspects a local file, directory, command, or term in <15ms and queries a warm
 background `agy` session (auto-started, auto-exits when idle) for a neutral,
@@ -23,9 +23,9 @@ import time
 import zipfile
 from pathlib import Path
 
-DEFAULT_MODEL = os.environ.get("WHATSIT_MODEL", "gemini-helium-low")
-IDLE_TIMEOUT_SEC = int(os.environ.get("WHATSIT_IDLE_TIMEOUT", "900"))  # 15 min
-MAX_TURNS_PER_SESSION = int(os.environ.get("WHATSIT_MAX_TURNS", "25"))
+DEFAULT_MODEL = os.environ.get("WHTS_MODEL", "gemini-helium-low")
+IDLE_TIMEOUT_SEC = int(os.environ.get("WHTS_IDLE_TIMEOUT", "900"))  # 15 min
+MAX_TURNS_PER_SESSION = int(os.environ.get("WHTS_MAX_TURNS", "25"))
 TURN_TIMEOUT_SEC = 45.0
 MAX_SCAN_ENTRIES = 500
 MAX_LIST_ITEMS = 25
@@ -55,19 +55,19 @@ def runtime_dir() -> Path:
     base = os.environ.get("XDG_RUNTIME_DIR")
     if base and os.path.isdir(base) and os.access(base, os.W_OK):
         return Path(base)
-    return Path(f"/tmp/whatsit-{os.getuid()}")
+    return Path(f"/tmp/whts-{os.getuid()}")
 
 
 def sock_path() -> Path:
     d = runtime_dir()
     d.mkdir(parents=True, exist_ok=True)
-    return d / "whatsit.sock"
+    return d / "whts.sock"
 
 
 def pid_path() -> Path:
     d = runtime_dir()
     d.mkdir(parents=True, exist_ok=True)
-    return d / "whatsit.pid"
+    return d / "whts.pid"
 
 
 def fmt_size(n: int) -> str:
@@ -142,7 +142,7 @@ def resolve_target(raw_args: list[str]) -> tuple[str, Path | None]:
     if not joined:
         return ".", Path.cwd()
 
-    # Exact path (supports unquoted names with spaces, e.g. `whatsit Рабочая папка`)
+    # Exact path (supports unquoted names with spaces, e.g. `whts Рабочая папка`)
     cand = Path(joined).expanduser()
     if cand.exists() or cand.is_symlink():
         return joined, cand
@@ -759,7 +759,7 @@ def query_direct(prompt: str, model: str) -> int:
                 sys.stdout.flush()
                 got_delta = True
             if res.get("status") not in ("SUCCESS", None):
-                sys.stderr.write(f"whatsit: {res.get('error', res.get('status'))}\n")
+                sys.stderr.write(f"whts: {res.get('error', res.get('status'))}\n")
                 proc.wait()
                 return 1
     proc.wait()
@@ -768,14 +768,14 @@ def query_direct(prompt: str, model: str) -> int:
         sys.stdout.flush()
     if not got_delta and proc.returncode != 0:
         err = proc.stderr.read().strip() if proc.stderr else ""
-        sys.stderr.write(f"whatsit: agy error ({proc.returncode}): {err}\n")
+        sys.stderr.write(f"whts: agy error ({proc.returncode}): {err}\n")
         return proc.returncode or 1
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        prog="whatsit",
+        prog="whts",
         description="Быстрая консольная справка по файлу, папке, команде или термину через agy.",
     )
     parser.add_argument(
@@ -799,9 +799,9 @@ def main() -> int:
 
     if args.stop:
         if stop_daemon():
-            print("whatsit daemon stopped")
+            print("whts daemon stopped")
         else:
-            print("whatsit daemon not running")
+            print("whts daemon not running")
         return 0
 
     if args.status:
